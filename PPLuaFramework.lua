@@ -337,6 +337,7 @@ function Framework.UnityHelper.init()
   
   _G[ 'mono_getStaticField' ] = Framework.UnityHelper.mono_getStaticField
   _G[ 'mono_getStaticValue' ] = Framework.UnityHelper.mono_getStaticValue
+  _G[ 'mono_setStaticValue' ] = Framework.UnityHelper.mono_setStaticValue
   _G[ 'mono_invokeMethodFromClass' ] = Framework.UnityHelper.mono_invokeMethodFromClass
   _G[ 'mono_isObjectOfClass' ] = Framework.UnityHelper.mono_isObjectOfClass
   _G[ 'mono_findInstancesOfClassValidated' ] = Framework.UnityHelper.mono_findInstancesOfClassValidated
