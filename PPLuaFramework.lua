@@ -92,12 +92,14 @@ end
 function Framework.Timer.create(name, interval, callback)
   assert( type(name) == 'string', 'timer name must be a string' )
   assert( type(interval) == 'number', 'interval must be provided as a number' )
+  assert( type(callback) == 'function', 'callback must be a function' )
 
   Framework.Timer.destroy( name )
   
   local timer = createTimer(nil, false)
   timer.Interval = interval
   timer.OnTimer = callback
+  timer.Enabled = true
   Framework.Timer.TimerItems[name] = timer
   return timer
 end
@@ -202,8 +204,27 @@ end
 
 function Framework.MemRecs.disable(memrec)
   assert( memrec ~= nil, 'memrec must be valid' )
-  assert( memrec.getClassName and memrec.getClassName() == 'TMemoryRecord', 'not a memrec' )
-  createTimer( 250, function() memrec.Active = false end )
+  assert( memrec.getClassName and synchronize(function() return memrec.getClassName() end) == 'TMemoryRecord', 'not a memrec' )
+  createTimer(
+    250,
+    function()
+      synchronize(function()
+        memrec.Active = false
+      end)
+    end
+  )
+end
+
+function Framework.MemRecs.getBy(idOrDescription)
+  assert( idOrDescription ~= nil, 'memrec identifier must be valid' )
+  assert( type(idOrDescription) == 'string' or type(idOrDescription) == 'number', 'identifier must be string/number' )
+  
+  if type(idOrDescription) == 'number' then
+    return AddressList.getMemoryRecordByID( idOrDescription ) or nil
+  end
+  
+  return AddressList.getMemoryRecordByDescription( idOrDescription ) or nil
+
 end
 
 function Framework.MemRecs.toggleFlag(memrec, flag, description, onValue, offValue)
@@ -315,9 +336,14 @@ function Framework.UnityHelper.init()
   if not LaunchMonoDataCollector() then error('monocollector failed') end
   
   _G[ 'mono_getStaticField' ] = Framework.UnityHelper.mono_getStaticField
+  _G[ 'mono_getStaticValue' ] = Framework.UnityHelper.mono_getStaticValue
   _G[ 'mono_invokeMethodFromClass' ] = Framework.UnityHelper.mono_invokeMethodFromClass
+  _G[ 'mono_isObjectOfClass' ] = Framework.UnityHelper.mono_isObjectOfClass
+  _G[ 'mono_findInstancesOfClassValidated' ] = Framework.UnityHelper.mono_findInstancesOfClassValidated
+  
   _G[ 'registerClassSymbol' ] = Framework.UnityHelper.registerClassSymbol
   _G[ 'getMonoStructsFor' ] = Framework.UnityHelper.getMonoStructsFor
+
   _G[ 'tryDisassembleDetour' ] = Framework.UnityHelper.tryDisassembleDetour
   _G[ 'tryCompileDetour' ] = Framework.UnityHelper.tryCompileDetour
   _G[ 'tryCompileScript' ] = Framework.UnityHelper.tryCompileScript
@@ -349,6 +375,61 @@ function Framework.UnityHelper.mono_getStaticField(className, fieldName, namespa
     end
   end
   
+  error('field not found.')
+end
+
+function Framework.UnityHelper.mono_getStaticValue(className, fieldName, namespace)
+  assert( className ~= nil and className ~= '', 'class name invalid' )
+  assert( fieldName ~= nil and fieldName ~= '', 'field name invalid' )
+  namespace = namespace or ''
+  
+  local classID = mono_findClass( namespace, className )
+  if classID == nil or classID == 0 then error('class not found') end
+  
+  local fields = mono_class_enumFields(classID, true)
+  if fields == nil then error('could not enumerate class fields') end
+  
+  local field = nil
+
+  for i = 1, #fields do
+    local field = fields[i]
+
+    if field.name == fieldName or field.altname == fieldName then
+
+      if not field.isStatic then error('field is not static') end
+
+      return mono_class_getStaticFieldValue(classID, field.field)
+    end
+  end
+  
+  error('field not found.')
+end
+
+function Framework.UnityHelper.mono_setStaticValue(className, fieldName, value, namespace)
+  assert( className ~= nil and className ~= '', 'class name invalid' )
+  assert( fieldName ~= nil and fieldName ~= '', 'field name invalid' )
+  assert( value ~= nil, 'value invalid' )
+
+  namespace = namespace or ''
+
+  local classID = mono_findClass(namespace, className)
+  if classID == nil or classID == 0 then error('class not found') end
+
+  local fields = mono_class_enumFields(classID, true)
+  if fields == nil then error('could not enumerate class fields') end
+
+  for i = 1, #fields do
+    local field = fields[i]
+
+    if field.name == fieldName or field.altname == fieldName then
+
+      if not field.isStatic then error('field is not static') end
+      if field.isConst then error('field is constant') end
+
+      return mono_class_setStaticFieldValue(field.parent or classID, field.field, value)
+    end
+  end
+
   error('field not found.')
 end
 
@@ -390,6 +471,72 @@ function Framework.UnityHelper.mono_invokeMethodFromClass( className, methodName
   end
   
   return mono_invoke_method( domainName, methodID, addr, args_t )
+end
+
+function Framework.UnityHelper.mono_isObjectOfClass(object, className, domainName)
+  assert( object ~= nil and object ~= 0, 'object is null' )
+  assert( className ~= nil and className ~= '', 'class name invalid' )
+  local domainName = domainName or ''
+
+  local targetClass = mono_findClass( domainName, className )
+  if targetClass == 0 or targetClass == nil then error('class not found') end
+
+  local objClass, objClassName = mono_object_getClass( object )
+  if objClass == 0 or objClass == nil then return false end
+
+  if objClass == targetClass then return true end
+  
+  -- parents
+  while objClass and objClass ~= 0 do
+    if objClass == targetClass then return true end
+
+    local parent = mono_class_getParent( objClass )
+    objClass = parent
+  end
+
+  return false
+end
+
+function Framework.UnityHelper.mono_findInstancesOfClassValidated(className, domainName)
+  assert( className ~= nil and className ~= '', 'class name invalid' )
+  local domainName = domainName or ''
+
+  local targetClass = mono_findClass( domainName, className )
+  if targetClass == 0 or targetClass == nil then error('class not found') end
+
+  local list = mono_class_findInstancesOfClassListOnly( targetClass )
+  if list == nil then return {} end
+
+  local validatedInstances = {}
+
+  for _, obj in ipairs(list) do
+    if Framework.UnityHelper.mono_isObjectOfClass( obj, className, domainName ) then
+      table.insert( validatedInstances, obj )
+    end
+  end
+
+  return validatedInstances
+end
+
+function Framework.UnityHelper.mono_iterateList(list, structSize, callback)
+  assert( list ~= nil and list ~= 0, 'list is null' )
+  assert( structSize ~= nil and structSize ~= 0, 'struct size must be specified' )
+  assert( type(callback) == 'function', 'callback has to be a function' )
+
+  local items = readPointer( list + 0x10 )
+  local count = readInteger( list + 0x18 )
+  assert( count and count >= 0 and count <= 10000, 'invalid list size' )
+  if count == 0 then return end
+
+  assert( items and items ~= 0, 'items null' )
+
+  local capacity = readQword( items + 0x18 )
+
+  assert( capacity and capacity >= count and capacity <= 4096 , 'capacity invalid' )
+
+  for i = 0, count - 1 do
+    pcall( callback, getAddress( items + 0x20 + i * structSize ) )
+  end
 end
 
 function Framework.UnityHelper.registerClassSymbol(className, namespace)
@@ -553,11 +700,12 @@ Framework.API =
 
   pp_mrTimeout = Framework.MemRecs.disable,
   pp_mrToggle = Framework.MemRecs.toggleFlag,
+  pp_mrGet = Framework.MemRecs.getBy,
   
   pp_procOpen = Framework.CEHelper.iterateOpenProcess,
   pp_clean = Framework.CEHelper.cleanMenuItems,
   pp_monoInit = Framework.UnityHelper.init,
-
+  
 }
 
 for functionName, implementation in pairs(Framework.API) do
